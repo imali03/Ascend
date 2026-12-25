@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Home, Dumbbell, History, TrendingUp, Plus, Check, X, Flame, Trophy, Calendar, Clock, ChevronRight, ChevronDown, Search, Loader2, RotateCcw, Link2, Filter, Moon } from 'lucide-react';
 import { PROGRAM, ROTATION_SEQUENCE, WORKOUT_IDS, getProgramWeeklyVolume } from './program.js';
 // Storage shim — replaces Claude's window.storage with browser localStorage
@@ -52,7 +52,15 @@ const getAllExercises = (workout) => {
   return out;
 };
 
-// PR detection: best (weight × reps) per exercise NAME across history
+// The reps always come from the same lift as the winning weight.
+const beatsPR = (lift, best) => !best || lift.w > best.w || (lift.w === best.w && lift.r > best.r);
+
+const completedLift = (set) => {
+  if (!set.done || set.w === '' || set.r === '' || set.w == null || set.r == null) return null;
+  const w = Number(set.w);
+  const r = Number(set.r);
+  return Number.isFinite(w) && w >= 0 && Number.isInteger(r) && r > 0 ? { w, r } : null;
+};
 const getPRs = (history) => {
   const prs = {};
   history.forEach((wk) => {
@@ -61,7 +69,7 @@ const getPRs = (history) => {
       ex.sets.forEach((s) => {
         if (!s.done) return;
         const cur = prs[ex.name];
-        if (!cur || s.w > cur.w || (s.w === cur.w && s.r > cur.r)) {
+        if (beatsPR(s, cur)) {
           prs[ex.name] = { w: s.w, r: s.r, date: wk.date, muscleGroups: ex.muscleGroups || [] };
         }
       });
@@ -100,15 +108,18 @@ const getThisWeekCount = (history) => {
   return history.filter((w) => new Date(w.date) >= monday).length;
 };
 
-// Last performance per exercise name
-const findPrevious = (history, exerciseName) => {
-  const sorted = [...history].reverse().sort((a, b) => new Date(b.date) - new Date(a.date));
-  for (const wk of sorted) {
-    if (!wk.exercises) continue;
-    const ex = wk.exercises.find((e) => e.name === exerciseName);
-    if (ex) return ex.sets.filter((s) => s.done);
+// Old logs only stored completed sets in order. New logs retain their original positions.
+const getSetPRs = (history, exerciseName) => {
+  const records = [];
+  for (const session of history) {
+    const exercise = session.exercises?.find(ex => ex.name === exerciseName);
+    exercise?.sets.forEach((set, index) => {
+      const slot = set.setIndex ?? index;
+      const lift = completedLift(set);
+      if (lift && beatsPR(lift, records[slot])) records[slot] = lift;
+    });
   }
-  return null;
+  return records;
 };
 
 // Weekly volume by muscle group from history
@@ -258,7 +269,10 @@ export default function FitnessTracker() {
         muscleGroups: ex.muscleGroups || [],
         supersetGroup: ex.supersetGroup,
         custom: !!ex.custom,
-        sets: ex.sets.filter((s) => s.done && s.w !== '' && s.r !== '').map((s) => ({ w: parseFloat(s.w), r: parseInt(s.r), done: true })),
+        sets: ex.sets.flatMap((set, setIndex) => {
+          const lift = completedLift(set);
+          return lift ? [{ ...lift, done: true, setIndex }] : [];
+        }),
       }))
       .filter((ex) => ex.sets.length > 0);
 
@@ -272,8 +286,7 @@ export default function FitnessTracker() {
     const prevPRs = getPRs(history);
     completed.forEach((ex) => {
       const prev = prevPRs[ex.name];
-      const best = ex.sets.reduce((a, b) => (b.w > a.w || (b.w === a.w && b.r > a.r) ? b : a), ex.sets[0]);
-      if (!prev || best.w > prev.w || (best.w === prev.w && best.r > prev.r)) ex.pr = true;
+      if (ex.sets.some(set => beatsPR(set, prev))) ex.pr = true;
     });
 
     const entry = {
@@ -869,7 +882,7 @@ function SectionRender({ section, exercises, allExercises, history, onUpdate, on
 }
 
 function ExerciseBlock({ ex, idx, isSupersetItem, history, onUpdate, onToggle, onAddSet, notesOpen, onToggleNotes }) {
-  const previous = findPrevious(history, ex.name);
+  const records = useMemo(() => getSetPRs(history, ex.name), [history, ex.name]);
 
   return (
     <div className="bg-zinc-900 border border-zinc-800 rounded-sm">
@@ -958,13 +971,15 @@ function ExerciseBlock({ ex, idx, isSupersetItem, history, onUpdate, onToggle, o
       <div className="p-3">
         <div className="grid grid-cols-12 gap-2 items-center px-2 pb-2 border-b border-zinc-800">
           <div className="col-span-1 text-[9px] tracking-wider text-zinc-500 font-display font-bold uppercase">Set</div>
-          <div className="col-span-4 text-[9px] tracking-wider text-zinc-500 font-display font-bold uppercase">Previous / Goal</div>
+          <div className="col-span-4 text-[9px] tracking-wider text-zinc-500 font-display font-bold uppercase">PR</div>
           <div className="col-span-3 text-[9px] tracking-wider text-zinc-500 font-display font-bold uppercase">Weight</div>
           <div className="col-span-2 text-[9px] tracking-wider text-zinc-500 font-display font-bold uppercase">Reps</div>
           <div className="col-span-2"></div>
         </div>
         {ex.sets.map((s, setIdx) => {
-          const prev = previous && previous[setIdx];
+          const lift = completedLift(s);
+          const saved = records[setIdx];
+          const record = lift && beatsPR(lift, saved) ? lift : saved;
           const target = ex.setTargets?.[setIdx];
           return (
             <div
@@ -974,13 +989,8 @@ function ExerciseBlock({ ex, idx, isSupersetItem, history, onUpdate, onToggle, o
               <div className="col-span-1">
                 <span className={`font-mono-stat text-sm font-bold ${s.done ? 'text-sky-400' : 'text-zinc-400'}`}>{setIdx + 1}</span>
               </div>
-              <div className="col-span-4">
-                {prev && <div className="font-mono-stat text-xs text-zinc-400">{prev.w} × {prev.r}</div>}
-                {target != null ? (
-                  <div className="text-xs font-display font-semibold text-sky-300">
-                    {target === 'تا حد توان' ? <bdi lang="fa" dir="rtl">تا حد توان</bdi> : `Goal ${target}`}
-                  </div>
-                ) : !prev && <span className="text-zinc-600">—</span>}
+              <div className="col-span-4 font-mono-stat text-xs text-sky-300" aria-live="polite">
+                {record ? `${record.w} × ${record.r}` : '—'}
               </div>
               <div className="col-span-3">
                 <input
@@ -990,7 +1000,7 @@ function ExerciseBlock({ ex, idx, isSupersetItem, history, onUpdate, onToggle, o
                   inputMode="decimal"
                   value={s.w}
                   onChange={(e) => onUpdate(idx, setIdx, 'w', e.target.value)}
-                  placeholder={prev ? prev.w : '0'}
+                  placeholder="0"
                   className={`w-full px-2 py-1.5 bg-zinc-950 border rounded-sm text-sm font-mono-stat text-white outline-none focus:border-sky-500 ${s.done ? 'border-sky-500/50' : 'border-zinc-800'}`}
                 />
               </div>
@@ -1001,7 +1011,7 @@ function ExerciseBlock({ ex, idx, isSupersetItem, history, onUpdate, onToggle, o
                   inputMode="numeric"
                   value={s.r}
                   onChange={(e) => onUpdate(idx, setIdx, 'r', e.target.value)}
-                placeholder={String(target === 'تا حد توان' ? '–' : target ?? prev?.r ?? '0')}
+                placeholder={String(target === 'تا حد توان' ? '–' : target ?? '0')}
                   className={`w-full px-2 py-1.5 bg-zinc-950 border rounded-sm text-sm font-mono-stat text-white outline-none focus:border-sky-500 ${s.done ? 'border-sky-500/50' : 'border-zinc-800'}`}
                 />
               </div>
